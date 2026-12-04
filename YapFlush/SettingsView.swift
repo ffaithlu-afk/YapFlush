@@ -325,7 +325,7 @@ struct SettingsView: View {
             } header: {
                 Text("语音输入快捷键")
             } footer: {
-                Text("按住快捷键说话，松开后自动粘贴；录音期间可按 Esc 取消。支持单按左 Option、左 Control、F1–F20 或组合键。")
+                Text("按住快捷键说话，松开后自动粘贴；录音期间可按 Esc 取消。支持单按左右 Option / Control / Command / Shift / Fn、F1–F20 或组合键。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -886,41 +886,73 @@ struct SettingsView: View {
                 .help("恢复默认（\(mode.defaultShortcut.label)）")
             }
 
-            Button {
-                controller.toggleShortcutCapture(for: mode)
-            } label: {
-                HStack(spacing: 5) {
-                    if listening {
-                        Circle()
-                            .fill(Color.accentColor)
-                            .frame(width: 6, height: 6)
-                        Text("按下新快捷键…")
-                            .font(.system(size: 12, weight: .medium))
-                    } else {
-                        Text(shortcut.label)
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
+            HStack(spacing: 6) {
+                Button {
+                    controller.toggleShortcutCapture(for: mode)
+                } label: {
+                    HStack(spacing: 5) {
+                        if listening {
+                            Circle()
+                                .fill(Color.accentColor)
+                                .frame(width: 6, height: 6)
+                            Text("按下新快捷键…")
+                                .font(.system(size: 12, weight: .medium))
+                        } else {
+                            Text(shortcut.label)
+                                .font(.system(size: 12, weight: .medium, design: .rounded))
+                        }
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .frame(minWidth: 96)
+                    .background(
+                        listening
+                            ? Color.accentColor.opacity(0.12)
+                            : Color(nsColor: .controlBackgroundColor),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(
+                                listening ? Color.accentColor : Color(nsColor: .separatorColor),
+                                lineWidth: listening ? 1.25 : 0.75
+                            )
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .frame(minWidth: 92)
-                .background(
-                    listening
-                        ? Color.accentColor.opacity(0.12)
-                        : Color(nsColor: .controlBackgroundColor),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(
-                            listening ? Color.accentColor : Color(nsColor: .separatorColor),
-                            lineWidth: listening ? 1.25 : 0.75
-                        )
+                .buttonStyle(.plain)
+                .help("点击后按下新的\(mode.name)快捷键")
+                .accessibilityLabel(listening ? "等待录入\(mode.name)快捷键" : "更改\(mode.name)快捷键，当前为 \(shortcut.label)")
+
+                Menu {
+                    ForEach(Shortcut.quickPresets, id: \.label) { preset in
+                        Button {
+                            controller.applyShortcutPreset(preset, for: mode)
+                        } label: {
+                            if shortcut.matches(preset) {
+                                Label(preset.label, systemImage: "checkmark")
+                            } else {
+                                Text(preset.label)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.75)
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("快速选择常用快捷键")
             }
-            .buttonStyle(.plain)
-            .help("点击后按下新的\(mode.name)快捷键")
-            .accessibilityLabel(listening ? "等待录入\(mode.name)快捷键" : "更改\(mode.name)快捷键，当前为 \(shortcut.label)")
         }
         .padding(.vertical, 2)
     }

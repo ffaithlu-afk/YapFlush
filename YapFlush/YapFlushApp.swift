@@ -67,6 +67,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
     private var shortcutMonitor: Any?
     private var shortcutCaptureTimeout: Task<Void, Never>?
     private var capturingModifier: StandaloneModifier?
+    private var captureRawFlags: UInt = 0
     private var deviceObservers: [NSObjectProtocol] = []
     private var permissionTimer: Timer?
     private var job: Job?
@@ -137,7 +138,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         updateIcon("waveform")
         hotkey.onPress = { [weak self] mode in
             guard let self else { return }
-            if let captureMode = self.shortcutCaptureMode, self.window?.isKeyWindow == true {
+            if let captureMode = self.shortcutCaptureMode, self.window?.isVisible == true {
                 self.setShortcut(self.preferences.shortcut(for: mode), for: captureMode)
             } else {
                 self.startRecording(for: mode)
@@ -253,7 +254,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
             settings.title = "YapFlush 设置"
             settings.titleVisibility = .hidden
             settings.titlebarAppearsTransparent = true
-            settings.isMovableByWindowBackground = true
+            settings.isMovableByWindowBackground = false
             settings.isReleasedWhenClosed = false
             settings.contentMinSize = NSSize(width: 640, height: 500)
             settings.collectionBehavior = [.moveToActiveSpace]
@@ -262,8 +263,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
             settings.center()
             window = settings
         }
-        NSApp.activate()
-        window?.makeKeyAndOrderFront(nil)
+        activateSettingsWindow()
         if permissionTimer == nil {
             permissionTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -401,6 +401,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         }
     }
 
+    private func activateSettingsWindow() {
+        NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        window?.makeKeyAndOrderFront(nil)
+    }
+
     // MARK: - Shortcut Capture
 
     func toggleShortcutCapture(for mode: OutputMode) {
@@ -408,19 +413,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
             stopShortcutCapture()
             if current == mode { return }
         }
+        activateSettingsWindow()
+        window?.makeFirstResponder(nil)
+        hotkey.isCapturing = true
+        captureRawFlags = NSEvent.modifierFlags.rawValue
         shortcutCaptureMode = mode
-        shortcutNote = "按 Esc 取消。"
+        shortcutNote = "请按下新快捷键（支持单按左右 Option / Control / Command / Shift / Fn、F1–F20 或组合键），按 Esc 取消。"
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            guard let self, self.shortcutCaptureMode == mode, self.window?.isKeyWindow == true else { return event }
+            guard let self, self.shortcutCaptureMode == mode, self.window?.isVisible == true else { return event }
             if event.type == .flagsChanged {
-                if let modifier = StandaloneModifier(keyCode: event.keyCode) {
-                    if modifier.isDown(in: event) {
-                        self.capturingModifier = modifier.hasOtherModifier(in: event) || self.capturingModifier != nil ? nil : modifier
+                let previousRaw = self.captureRawFlags
+                self.captureRawFlags = event.modifierFlags.rawValue
+                if let transition = StandaloneModifier.detectTransition(from: previousRaw, to: event) {
+                    let modifier = transition.modifier
+                    if transition.isDown {
+                        if modifier.hasOtherModifier(in: event) || self.capturingModifier != nil {
+                            self.capturingModifier = nil
+                        } else {
+                            self.capturingModifier = modifier
+                            self.shortcutNote = "已检测到 \(modifier.shortcut.label)（松开即设为快捷键，或继续按其他键组成组合键）"
+                        }
                     } else if self.capturingModifier == modifier {
                         self.setShortcut(modifier.shortcut, for: mode)
                     }
                 } else {
                     self.capturingModifier = nil
+                    if event.keyCode == kVK_CapsLock {
+                        self.shortcutNote = "Caps Lock 本身不支持直接录为热键；若外接键盘想用它，可在系统设置将其映射为 Control，或换其他键。"
+                    } else {
+                        self.shortcutNote = "当前按键（keyCode \(event.keyCode)）未识别为标准修饰键，可换组合键或点右侧 ↕ 菜单选择。"
+                    }
                 }
                 return event
             }
@@ -431,7 +453,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
             } else if let shortcut = Shortcut(event: event) {
                 self.setShortcut(shortcut, for: mode)
             } else {
-                self.shortcutNote = "可以单按左 Option、左 Control、F1–F20，或按组合键。"
+                self.shortcutNote = "不能单独使用普通字母/数字键，请搭配 ⌘/⌥/⌃，或单按左右 Option / Control / Command / Shift / Fn / F1–F20。"
             }
             return nil
         }
@@ -439,7 +461,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
             try? await Task.sleep(for: .seconds(15))
             guard let self, !Task.isCancelled, self.shortcutCaptureMode == mode else { return }
             self.stopShortcutCapture()
-            self.shortcutNote = "没有录入快捷键。点击当前键可重试。"
+            self.shortcutNote = "没有录入快捷键。点击按钮或右侧下拉菜单选择即可。"
         }
     }
 
@@ -450,11 +472,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         shortcutMonitor = nil
         capturingModifier = nil
         shortcutCaptureMode = nil
+        hotkey.isCapturing = false
         shortcutNote = ""
     }
 
     func restoreDefaultShortcut(for mode: OutputMode) {
         setShortcut(mode.defaultShortcut, for: mode)
+    }
+
+    func applyShortcutPreset(_ shortcut: Shortcut, for mode: OutputMode) {
+        setShortcut(shortcut, for: mode)
     }
 
     private func setShortcut(_ candidate: Shortcut, for mode: OutputMode) {

@@ -27,16 +27,24 @@ final class GlobalShortcut {
     private var releaseTimer: Timer?
     private var sawKeyDown = false
     private var sawModifiersDown = false
+    private var lastRawFlags: UInt = 0
 
     var onPress: ((OutputMode) -> Void)?
     var onRelease: ((OutputMode) -> Void)?
     var onCancel: ((OutputMode) -> Void)?
+    var isCapturing = false {
+        didSet {
+            if isCapturing {
+                cancelPendingModifier()
+            }
+        }
+    }
 
     func isRegistered(for mode: OutputMode) -> Bool { bindings[mode] != nil }
 
     func register(_ shortcut: Shortcut, for mode: OutputMode) throws {
         guard shortcut.isValid else {
-            throw VoiceTypeError.message("可以单按左 Option、左 Control、F1–F20，或按组合键。")
+            throw VoiceTypeError.message("支持单按左右 Option / Control / Command / Shift / Fn、F1–F20，或任意组合键。")
         }
         if bindings[mode]?.shortcut.matches(shortcut) == true { return }
         if let other = bindings.first(where: { $0.key != mode && $0.value.shortcut.matches(shortcut) })?.key {
@@ -152,6 +160,7 @@ final class GlobalShortcut {
         }
         globalMonitor = global
         localMonitor = local
+        lastRawFlags = NSEvent.modifierFlags.rawValue
     }
 
     private func removeMonitors() {
@@ -159,26 +168,42 @@ final class GlobalShortcut {
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         globalMonitor = nil
         localMonitor = nil
+        lastRawFlags = 0
     }
 
     private func handleModifierEvent(_ event: NSEvent, allowStart: Bool) {
-        let modifier = event.type == .flagsChanged ? StandaloneModifier(keyCode: event.keyCode) : nil
+        let previousRaw = lastRawFlags
+        if event.type == .flagsChanged {
+            lastRawFlags = event.modifierFlags.rawValue
+        }
+        guard !isCapturing else { return }
+
+        let transition = event.type == .flagsChanged
+            ? StandaloneModifier.detectTransition(from: previousRaw, to: event)
+            : nil
+
         if let mode = pendingModifier?.mode ?? heldMode,
            let active = bindings[mode]?.shortcut.standaloneModifier {
-            if modifier == active {
-                if !active.isDown(in: event) {
+            if let transition, transition.modifier == active {
+                if !transition.isDown {
                     cancelPendingModifier()
                     endHold(for: mode)
                 }
+                return
+            }
+            if event.type == .flagsChanged, !active.isDown(in: event) {
+                cancelPendingModifier()
+                endHold(for: mode)
                 return
             }
             // A key or click while a modifier is down belongs to the foreground app.
             cancelModifierHold()
         }
 
-        guard allowStart, heldMode == nil, pendingModifier == nil, let modifier,
-              modifier.isDown(in: event), !modifier.hasOtherModifier(in: event),
-              let mode = bindings.first(where: { $0.value.shortcut.standaloneModifier == modifier })?.key else { return }
+        guard allowStart, heldMode == nil, pendingModifier == nil,
+              let transition, transition.isDown,
+              !transition.modifier.hasOtherModifier(in: event),
+              let mode = bindings.first(where: { $0.value.shortcut.standaloneModifier == transition.modifier })?.key else { return }
 
         let task = Task { [weak self] in
             // Let regular modifier combinations reach the foreground app before opening the microphone.

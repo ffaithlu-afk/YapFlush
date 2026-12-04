@@ -14,35 +14,150 @@ enum OutputMode: String, CaseIterable, Identifiable {
     fileprivate var shortcutPreference: String { self == .english ? "shortcut" : "chineseShortcut" }
 }
 
-enum StandaloneModifier {
+enum StandaloneModifier: Equatable {
     case leftOption
+    case rightOption
     case leftControl
+    case rightControl
+    case leftCommand
+    case rightCommand
+    case leftShift
+    case rightShift
+    case function
 
     init?(keyCode: UInt16) {
         switch Int(keyCode) {
         case kVK_Option: self = .leftOption
+        case kVK_RightOption: self = .rightOption
         case kVK_Control: self = .leftControl
+        case kVK_RightControl: self = .rightControl
+        case kVK_Command: self = .leftCommand
+        case kVK_RightCommand: self = .rightCommand
+        case kVK_Shift: self = .leftShift
+        case kVK_RightShift: self = .rightShift
+        case kVK_Function: self = .function
         default: return nil
         }
     }
 
-    var shortcut: Shortcut { self == .leftOption ? .leftOption : .leftControl }
-    var carbonMask: UInt32 { UInt32(self == .leftOption ? optionKey : controlKey) }
+    var shortcut: Shortcut {
+        switch self {
+        case .leftOption: .leftOption
+        case .rightOption: .rightOption
+        case .leftControl: .leftControl
+        case .rightControl: .rightControl
+        case .leftCommand: .leftCommand
+        case .rightCommand: .rightCommand
+        case .leftShift: .leftShift
+        case .rightShift: .rightShift
+        case .function: .fnKey
+        }
+    }
 
-    private var combinedFlag: NSEvent.ModifierFlags { self == .leftOption ? .option : .control }
-    private var leftMask: UInt { UInt(self == .leftOption ? NX_DEVICELALTKEYMASK : NX_DEVICELCTLKEYMASK) }
-    private var rightMask: UInt { UInt(self == .leftOption ? NX_DEVICERALTKEYMASK : NX_DEVICERCTLKEYMASK) }
+    var carbonMask: UInt32 {
+        switch self {
+        case .leftOption, .rightOption: UInt32(optionKey)
+        case .leftControl, .rightControl: UInt32(controlKey)
+        case .leftCommand, .rightCommand: UInt32(cmdKey)
+        case .leftShift, .rightShift: UInt32(shiftKey)
+        case .function: 0
+        }
+    }
+
+    private var combinedFlag: NSEvent.ModifierFlags {
+        switch self {
+        case .leftOption, .rightOption: .option
+        case .leftControl, .rightControl: .control
+        case .leftCommand, .rightCommand: .command
+        case .leftShift, .rightShift: .shift
+        case .function: .function
+        }
+    }
+
+    private var sideMasks: (selfMask: UInt, oppositeMask: UInt)? {
+        switch self {
+        case .leftOption:   (UInt(NX_DEVICELALTKEYMASK), UInt(NX_DEVICERALTKEYMASK))
+        case .rightOption:  (UInt(NX_DEVICERALTKEYMASK), UInt(NX_DEVICELALTKEYMASK))
+        case .leftControl:  (UInt(NX_DEVICELCTLKEYMASK), UInt(NX_DEVICERCTLKEYMASK))
+        case .rightControl: (UInt(NX_DEVICERCTLKEYMASK), UInt(NX_DEVICELCTLKEYMASK))
+        case .leftCommand:  (UInt(NX_DEVICELCMDKEYMASK), UInt(NX_DEVICERCMDKEYMASK))
+        case .rightCommand: (UInt(NX_DEVICERCMDKEYMASK), UInt(NX_DEVICELCMDKEYMASK))
+        case .leftShift:    (UInt(NX_DEVICELSHIFTKEYMASK), UInt(NX_DEVICERSHIFTKEYMASK))
+        case .rightShift:   (UInt(NX_DEVICERSHIFTKEYMASK), UInt(NX_DEVICELSHIFTKEYMASK))
+        case .function:     nil
+        }
+    }
 
     func isDown(in event: NSEvent) -> Bool {
+        guard let masks = sideMasks else {
+            return event.modifierFlags.contains(.function)
+        }
         let raw = event.modifierFlags.rawValue
-        let sideBits = raw & (leftMask | rightMask)
-        return sideBits == 0 ? event.modifierFlags.contains(combinedFlag) : sideBits & leftMask != 0
+        let sideBits = raw & (masks.selfMask | masks.oppositeMask)
+        // Some external Bluetooth keyboard drivers report only the aggregate flag without L/R side bits.
+        return sideBits == 0 ? event.modifierFlags.contains(combinedFlag) : sideBits & masks.selfMask != 0
     }
 
     func hasOtherModifier(in event: NSEvent) -> Bool {
-        let modifiers: NSEvent.ModifierFlags = [.shift, .control, .option, .command]
-        return !event.modifierFlags.intersection(modifiers.subtracting(combinedFlag)).isEmpty ||
-            event.modifierFlags.rawValue & rightMask != 0
+        let standardModifiers: NSEvent.ModifierFlags = [.shift, .control, .option, .command]
+        if self == .function {
+            return !event.modifierFlags.intersection(standardModifiers).isEmpty
+        }
+        let otherStandard = !event.modifierFlags.intersection(standardModifiers.subtracting(combinedFlag)).isEmpty
+        let oppositeDown = sideMasks.map { event.modifierFlags.rawValue & $0.oppositeMask != 0 } ?? false
+        return otherStandard || oppositeDown
+    }
+
+    /// Detects modifier press/release from logical modifier flags + L/R side bits rather than trusting raw keyCode alone.
+    /// Keeps external Bluetooth keyboards and macOS System Settings modifier remaps (Option↔Command, CapsLock→Control) working reliably.
+    static func detectTransition(from previousRaw: UInt, to event: NSEvent) -> (modifier: StandaloneModifier, isDown: Bool)? {
+        let currentRaw = event.modifierFlags.rawValue
+        let prevFlags = NSEvent.ModifierFlags(rawValue: previousRaw)
+        let currFlags = event.modifierFlags
+
+        let sideSpecs: [(mask: UInt, mod: StandaloneModifier)] = [
+            (UInt(NX_DEVICELALTKEYMASK), .leftOption),
+            (UInt(NX_DEVICERALTKEYMASK), .rightOption),
+            (UInt(NX_DEVICELCTLKEYMASK), .leftControl),
+            (UInt(NX_DEVICERCTLKEYMASK), .rightControl),
+            (UInt(NX_DEVICELCMDKEYMASK), .leftCommand),
+            (UInt(NX_DEVICERCMDKEYMASK), .rightCommand),
+            (UInt(NX_DEVICELSHIFTKEYMASK), .leftShift),
+            (UInt(NX_DEVICERSHIFTKEYMASK), .rightShift)
+        ]
+        for spec in sideSpecs {
+            let wasDown = (previousRaw & spec.mask) != 0
+            let nowDown = (currentRaw & spec.mask) != 0
+            if wasDown != nowDown {
+                return (spec.mod, nowDown)
+            }
+        }
+
+        let aggregateSpecs: [(flag: NSEvent.ModifierFlags, rightCode: Int, left: StandaloneModifier, right: StandaloneModifier)] = [
+            (.option, kVK_RightOption, .leftOption, .rightOption),
+            (.control, kVK_RightControl, .leftControl, .rightControl),
+            (.command, kVK_RightCommand, .leftCommand, .rightCommand),
+            (.shift, kVK_RightShift, .leftShift, .rightShift)
+        ]
+        for spec in aggregateSpecs {
+            let wasDown = prevFlags.contains(spec.flag)
+            let nowDown = currFlags.contains(spec.flag)
+            if wasDown != nowDown {
+                let mod = Int(event.keyCode) == spec.rightCode ? spec.right : spec.left
+                return (mod, nowDown)
+            }
+        }
+
+        let wasFn = prevFlags.contains(.function)
+        let nowFn = currFlags.contains(.function)
+        if wasFn != nowFn {
+            return (.function, nowFn)
+        }
+
+        if let mod = StandaloneModifier(keyCode: event.keyCode) {
+            return (mod, mod.isDown(in: event))
+        }
+        return nil
     }
 }
 
@@ -78,7 +193,20 @@ struct Shortcut: Codable, Equatable {
     let keyLabel: String
 
     static let leftOption = Shortcut(keyCode: UInt32(kVK_Option), modifiers: 0, keyLabel: "左 Option")
+    static let rightOption = Shortcut(keyCode: UInt32(kVK_RightOption), modifiers: 0, keyLabel: "右 Option")
     static let leftControl = Shortcut(keyCode: UInt32(kVK_Control), modifiers: 0, keyLabel: "左 Control")
+    static let rightControl = Shortcut(keyCode: UInt32(kVK_RightControl), modifiers: 0, keyLabel: "右 Control")
+    static let leftCommand = Shortcut(keyCode: UInt32(kVK_Command), modifiers: 0, keyLabel: "左 Command")
+    static let rightCommand = Shortcut(keyCode: UInt32(kVK_RightCommand), modifiers: 0, keyLabel: "右 Command")
+    static let leftShift = Shortcut(keyCode: UInt32(kVK_Shift), modifiers: 0, keyLabel: "左 Shift")
+    static let rightShift = Shortcut(keyCode: UInt32(kVK_RightShift), modifiers: 0, keyLabel: "右 Shift")
+    static let fnKey = Shortcut(keyCode: UInt32(kVK_Function), modifiers: 0, keyLabel: "Fn / 地球键")
+
+    static let quickPresets: [Shortcut] = [
+        .leftOption, .rightOption, .leftControl, .rightControl, .rightCommand, .fnKey,
+        Shortcut(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey), keyLabel: "Space"),
+        Shortcut(keyCode: UInt32(kVK_F5), modifiers: 0, keyLabel: "F5")
+    ]
 
     var standaloneModifier: StandaloneModifier? {
         guard modifiers == 0, let code = UInt16(exactly: keyCode) else { return nil }
